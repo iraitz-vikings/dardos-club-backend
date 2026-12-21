@@ -13,6 +13,9 @@ import {
   ladosDePartida,
   legsGanadosDePartida,
   indiceLadoDe,
+  anfitrionesDePartida,
+  ladosDelDispositivo,
+  listosEfectivos,
 } from "../lib/partidasHerramienta.js";
 import { limpiarConfigJuego } from "../lib/configuracionHerramienta.js";
 import { urlPublicaAmistoso } from "../lib/enlacesPublicos.js";
@@ -434,6 +437,7 @@ function formatearPartida(fila) {
     lados: ladosDePartida(fila),
     legsGanadosLados: legsGanadosDePartida(fila),
     ordenLados: fila.ordenLados || [],
+    anfitriones: anfitrionesDePartida(fila),
   };
 }
 
@@ -449,9 +453,12 @@ function esPartidaRemota(partida) {
 
 // La sala de espera se da por completada cuando cada lado tiene al menos un
 // jugador que ha pulsado "Inicio" (en parejas basta con uno de los dos: lo
-// normal es que cada pareja comparta dispositivo).
+// normal es que cada pareja comparta dispositivo). Los que juegan en el
+// dispositivo de otro (ver `anfitriones` en schema.prisma) cuentan como
+// listos en cuanto lo está su anfitrión.
 function ladosListos(partida, listos) {
-  return ladosDePartida(partida).every((l) => l.jugadoresId.some((id) => listos.has(id)));
+  const efectivos = listosEfectivos(partida, listos);
+  return ladosDePartida(partida).every((l) => l.jugadoresId.some((id) => efectivos.has(id)));
 }
 
 const MAX_JUGADORES_AMISTOSO = 8;
@@ -824,9 +831,96 @@ router.post("/:id/listo", requireJugadorOClub, async (req, res) => {
     }
     if (listo) actuales.add(req.jugadorPartidaId);
     else actuales.delete(req.jugadorPartidaId);
+    // Quien estaba apuntado en el dispositivo de otro y pulsa Inicio desde el
+    // suyo pasa a jugar en el suyo.
+    const anfitriones = { ...anfitrionesDePartida(partida) };
+    const cambiaAnfitriones = listo && req.jugadorPartidaId in anfitriones;
+    if (cambiaAnfitriones) delete anfitriones[req.jugadorPartidaId];
+    const conAnfitriones = { ...partida, anfitriones };
     const actualizada = await tx.partidaHerramienta.update({
       where: { id: partida.id },
-      data: { listosInicio: [...actuales], ...(ladosListos(partida, actuales) ? { modoJuego: "remoto" } : {}) },
+      data: {
+        listosInicio: [...actuales],
+        ...(cambiaAnfitriones ? { anfitriones } : {}),
+        ...(ladosListos(conAnfitriones, actuales) ? { modoJuego: "remoto" } : {}),
+      },
+    });
+    return { partida: actualizada };
+  });
+  if (resultado.fallo) return res.status(resultado.fallo[0]).json({ error: resultado.fallo[1] });
+  res.json(formatearPartida(resultado.partida));
+});
+
+// POST /api/partidas-herramienta/:id/dispositivo - varios jugadores en un
+// mismo dispositivo dentro de una partida remota (p.ej. dos juntos en un
+// dispositivo y un tercero desde el suyo). En la sala de espera, el jugador
+// con la sesión de PIN abierta en ese dispositivo (el anfitrión) añade a otro
+// participante que juega a su lado: body { jugadorId, pin } con el PIN de
+// ese otro jugador (así nadie se puede quedar con los turnos de un rival sin
+// que esté delante), o { jugadorId, pin, crearPin: true } si todavía no
+// tiene PIN de partidas (amigo dado de alta sobre la marcha: se le pone ese
+// PIN, igual que en POST /pin). Desde ese momento el invitado cuenta como
+// listo en cuanto lo esté su anfitrión, y en la partida el dispositivo del
+// anfitrión lleva también los turnos del lado del invitado (ver PUT
+// /:id/visita). body { jugadorId, quitar: true } lo quita (el anfitrión o el
+// propio invitado), sin PIN. Solo antes de empezar.
+router.post("/:id/dispositivo", requireJugadorPartida, pinLimiter, async (req, res) => {
+  const { jugadorId, pin, crearPin, quitar } = req.body || {};
+  if (!jugadorId) return res.status(400).json({ error: "Elige qué jugador juega en este dispositivo." });
+  const yo = req.jugadorPartidaId;
+
+  if (!quitar) {
+    // El PIN se comprueba antes de bloquear la fila (bcrypt tarda).
+    if (jugadorId === yo) return res.status(400).json({ error: "Tú ya juegas en este dispositivo." });
+    const jugador = await prisma.jugador.findUnique({ where: { id: jugadorId } });
+    if (!jugador) return res.status(404).json({ error: "Jugador no encontrado" });
+    if (crearPin) {
+      if (!pinValido(pin)) return res.status(400).json({ error: "Elige un PIN de 4 dígitos para ese jugador." });
+      if (jugador.pinPartidasHash) return res.status(409).json({ error: "Ese jugador ya tiene un PIN puesto: escribe el suyo." });
+      const creado = await prisma.jugador.updateMany({
+        where: { id: jugador.id, pinPartidasHash: null },
+        data: { pinPartidasHash: await bcrypt.hash(pin, 10) },
+      });
+      if (creado.count === 0) return res.status(409).json({ error: "Ese jugador ya tiene un PIN puesto: escribe el suyo." });
+    } else {
+      if (!jugador.pinPartidasHash) return res.status(409).json({ error: "Ese jugador todavía no tiene PIN.", sinPin: true });
+      if (!pin || !(await bcrypt.compare(String(pin), jugador.pinPartidasHash))) {
+        return res.status(401).json({ error: "PIN incorrecto" });
+      }
+    }
+  }
+
+  const resultado = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "PartidaHerramienta" WHERE id = ${req.params.id} FOR UPDATE`;
+    const partida = await tx.partidaHerramienta.findUnique({ where: { id: req.params.id } });
+    if (!partida) return { fallo: [404, "Partida no encontrada"] };
+    if (indiceLadoDe(partida, yo) === -1) return { fallo: [403, "No eres parte de este partido."] };
+    if (indiceLadoDe(partida, jugadorId) === -1) return { fallo: [400, "Ese jugador no juega este partido."] };
+    const empezada = !!partida.modoJuego || partida.legs.length > 0 || ladosListos(partida, new Set(partida.listosInicio || []));
+    if (empezada) return { fallo: [409, "El partido ya ha empezado."] };
+    const anfitriones = { ...anfitrionesDePartida(partida) };
+    let listos = partida.listosInicio || [];
+    if (quitar) {
+      if (anfitriones[jugadorId] !== yo && jugadorId !== yo) return { fallo: [403, "Ese jugador no está en tu dispositivo."] };
+      delete anfitriones[jugadorId];
+    } else {
+      if (anfitriones[yo]) return { fallo: [409, "Estás apuntado en el dispositivo de otro jugador: quítate de allí primero."] };
+      if (Object.values(anfitriones).includes(jugadorId)) {
+        return { fallo: [409, "Ese jugador ya tiene a otros en su dispositivo."] };
+      }
+      anfitriones[jugadorId] = yo;
+      // Juega aquí: su propio Inicio (si lo había pulsado en otro sitio) ya
+      // no cuenta, cuenta el del anfitrión.
+      listos = listos.filter((id) => id !== jugadorId);
+    }
+    const actuales = new Set(listos);
+    const actualizada = await tx.partidaHerramienta.update({
+      where: { id: partida.id },
+      data: {
+        anfitriones,
+        listosInicio: listos,
+        ...(ladosListos({ ...partida, anfitriones }, actuales) ? { modoJuego: "remoto" } : {}),
+      },
     });
     return { partida: actualizada };
   });
@@ -937,9 +1031,11 @@ router.post("/:id/legs", requireJugadorOClub, async (req, res) => {
 // rival, si acaba de terminar su turno de 3 dardos).
 //
 // Control de turno en el servidor (partidas remotas): solo puede escribir
-// aquí el lado que ya tenía el turno asignado (el de
+// aquí el dispositivo que lleva el lado que ya tenía el turno asignado (el de
 // partida.visitaEnCurso.turnoJugadorId) — así el dispositivo del rival no
-// puede pisar el marcador del otro mientras no le toca. Si todavía no hay ninguna visita guardada (partida recién creada o
+// puede pisar el marcador del otro mientras no le toca. Un dispositivo puede
+// llevar varios lados si su anfitrión ha añadido a otros jugadores (ver POST
+// /:id/dispositivo). Si todavía no hay ninguna visita guardada (partida recién creada o
 // entre leg y leg) se acepta el primer envío de cualquiera de los dos
 // participantes para arrancarla: no hay hoy una regla de "quién empieza"
 // explícita en el backend para amistosos, la fija el frontend.
@@ -955,7 +1051,7 @@ router.put("/:id/visita", requireJugadorOClub, async (req, res) => {
   const guardada = partida.visitaEnCurso;
   if (esPartidaRemota(partida) && !req.modoClub) {
     const turnoActual = guardada?.turnoJugadorId;
-    if (turnoActual && indiceLadoDe(partida, turnoActual) !== indiceLadoDe(partida, req.jugadorPartidaId)) {
+    if (turnoActual && !ladosDelDispositivo(partida, req.jugadorPartidaId).includes(indiceLadoDe(partida, turnoActual))) {
       return res.status(403).json({ error: "No es tu turno." });
     }
   }

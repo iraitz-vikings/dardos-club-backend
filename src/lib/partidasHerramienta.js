@@ -78,6 +78,35 @@ export function indiceLadoDe(partida, jugadorId) {
   return ladosDePartida(partida).findIndex((l) => l.jugadoresId.includes(jugadorId));
 }
 
+// Jugadores que juegan en el dispositivo de otro (ver `anfitriones` en
+// schema.prisma): { [jugadorIdInvitado]: jugadorIdAnfitrion }.
+export function anfitrionesDePartida(partida) {
+  const a = partida.anfitriones;
+  return a && typeof a === "object" && !Array.isArray(a) ? a : {};
+}
+
+// Índices de los lados que lleva el dispositivo de jugadorId en una partida
+// remota: el suyo y los de los jugadores que ha añadido a su dispositivo.
+export function ladosDelDispositivo(partida, jugadorId) {
+  const anfitriones = anfitrionesDePartida(partida);
+  const lados = [];
+  ladosDePartida(partida).forEach((l, i) => {
+    if (l.jugadoresId.some((id) => id === jugadorId || anfitriones[id] === jugadorId)) lados.push(i);
+  });
+  return lados;
+}
+
+// Jugadores que cuentan como "listos" en la sala de espera: los que han
+// pulsado Inicio y los que juegan en el dispositivo de alguno de ellos.
+export function listosEfectivos(partida, listos) {
+  const anfitriones = anfitrionesDePartida(partida);
+  const set = new Set(listos);
+  for (const [invitado, anfitrion] of Object.entries(anfitriones)) {
+    if (set.has(anfitrion)) set.add(invitado);
+  }
+  return set;
+}
+
 export async function partidosPendientesDeJugador(prisma, jugadorId) {
   const pendientes = [];
 

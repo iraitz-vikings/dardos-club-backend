@@ -468,7 +468,7 @@ router.post("/:id/fusionar", requireAdmin, async (req, res) => {
         const partidas = await tx.partidaHerramienta.findMany();
         let partidasCambiadas = 0;
         for (const p of partidas) {
-          const texto = JSON.stringify([p.jugadoresId1, p.jugadoresId2, p.legs, p.visitaEnCurso, p.senalCamara, p.listosInicio, p.lados]);
+          const texto = JSON.stringify([p.jugadoresId1, p.jugadoresId2, p.legs, p.visitaEnCurso, p.senalCamara, p.listosInicio, p.lados, p.anfitriones]);
           if (!texto.includes(origenId)) continue;
           await tx.partidaHerramienta.update({
             where: { id: p.id },
@@ -480,6 +480,7 @@ router.post("/:id/fusionar", requireAdmin, async (req, res) => {
               ...(p.senalCamara != null ? { senalCamara: cambiarId(p.senalCamara) } : {}),
               listosInicio: sinRepetidos(cambiarId(p.listosInicio || [])),
               ...(p.lados != null ? { lados: cambiarId(p.lados) } : {}),
+              ...(p.anfitriones != null ? { anfitriones: cambiarId(p.anfitriones) } : {}),
             },
           });
           partidasCambiadas += 1;

@@ -941,6 +941,15 @@ model PartidaHerramienta {
   // el orden en que tiran; el leg 1 lo empieza el primero, el 2 el segundo…
   // Vacío = el orden de los lados tal cual.
   ordenLados       Int[] @default([])
+  // Varios jugadores en un mismo dispositivo dentro de una partida remota
+  // (p.ej. dos juntos en un dispositivo y un tercero en remoto, 2026-12-21):
+  // { [jugadorIdInvitado]: jugadorIdAnfitrion }. En la sala de espera el
+  // anfitrión (el que tiene la sesión de PIN abierta en ese dispositivo)
+  // añade a los demás que juegan a su lado metiendo el PIN de cada uno, y a
+  // partir de ahí ese dispositivo puede llevar también los turnos de sus
+  // lados. Null/vacío = cada jugador en el suyo, como siempre. Ver
+  // POST /:id/dispositivo en src/routes/partidasHerramienta.js.
+  anfitriones      Json?
 
   creadoEn      DateTime @default(now())
   actualizadoEn DateTime @updatedAt

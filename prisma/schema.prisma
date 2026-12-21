@@ -11,6 +11,8 @@ enum Rol {
   jugador
   capitan
   admin
+  // Cuenta compartida del club (tablet del local): ver ROLES_VALIDOS en src/routes/auth.js.
+  club
 }
 
 enum OrigenTorneo {

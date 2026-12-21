@@ -471,21 +471,33 @@ const MAX_JUGADORES_AMISTOSO = 8;
 // contra 1). Se sigue aceptando el formato antiguo { rivalJugadorId } o
 // { rivalNombreNuevo } (el creador primero). Más { juego, alMejorDe,
 // apertura?, cierre?, modoCricket? }.
+//
+// Cuenta del club (rol "club", la tablet del local): crea un amistoso LOCAL
+// entre jugadores que están delante de la tablet. No juega ella ({ yo } no
+// vale), no se avisa a nadie (están ahí), y la partida nace ya en modo local
+// con todos listos, en el orden de tiro de la lista: se abre y se juega.
 router.post("/amistosa", requireAuth, async (req, res) => {
-  const creador = await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
-  if (!creador) {
+  const esClub = req.usuario.rol === "club";
+  const creador = esClub ? null : await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
+  if (!esClub && !creador) {
     return res.status(400).json({ error: "Tu cuenta de socio no tiene una ficha de jugador vinculada." });
   }
 
   let entrada = Array.isArray(req.body.participantes) ? req.body.participantes : null;
+  if (esClub && !entrada) return res.status(400).json({ error: "Elige los jugadores del amistoso." });
+  if (esClub && entrada.some((p) => p && p.yo)) {
+    return res.status(400).json({ error: "La cuenta del club no juega: elige los jugadores." });
+  }
   if (!entrada) {
     const { rivalJugadorId, rivalNombreNuevo } = req.body;
     if (rivalNombreNuevo && String(rivalNombreNuevo).trim()) entrada = [{ yo: true }, { nombreNuevo: rivalNombreNuevo }];
     else if (rivalJugadorId) entrada = [{ yo: true }, { jugadorId: rivalJugadorId }];
     else return res.status(400).json({ error: "Falta elegir un rival, o el nombre de un amigo nuevo." });
   }
-  if (!entrada.some((p) => p && p.yo)) entrada = [{ yo: true }, ...entrada];
-  if (entrada.length < 2) return res.status(400).json({ error: "Elige al menos un rival." });
+  if (!esClub && !entrada.some((p) => p && p.yo)) entrada = [{ yo: true }, ...entrada];
+  if (entrada.length < 2) {
+    return res.status(400).json({ error: esClub ? "Elige al menos dos jugadores." : "Elige al menos un rival." });
+  }
   if (entrada.length > MAX_JUGADORES_AMISTOSO) {
     return res.status(400).json({ error: `Como mucho ${MAX_JUGADORES_AMISTOSO} jugadores por amistoso.` });
   }
@@ -506,7 +518,7 @@ router.post("/amistosa", requireAuth, async (req, res) => {
       if (ids.has(creador.id)) return res.status(400).json({ error: "Estás repetido en la lista." });
       ids.add(creador.id);
     } else if (p.jugadorId) {
-      if (p.jugadorId === creador.id) return res.status(400).json({ error: "No puedes retarte a ti mismo." });
+      if (creador && p.jugadorId === creador.id) return res.status(400).json({ error: "No puedes retarte a ti mismo." });
       if (ids.has(p.jugadorId)) return res.status(400).json({ error: "Hay un jugador repetido en la lista." });
       const jugador = await prisma.jugador.findUnique({ where: { id: p.jugadorId } });
       if (!jugador) return res.status(404).json({ error: "Rival no encontrado." });
@@ -541,8 +553,10 @@ router.post("/amistosa", requireAuth, async (req, res) => {
       nombres1: [nombre(jugadores[0])],
       nombres2: resto.map(nombre),
       ...(jugadores.length > 2 ? { lados, legsGanadosLados: lados.map(() => 0) } : {}),
+      ...(esClub ? { creadaPorClub: true, modoJuego: "local", listosInicio: jugadores.map((j) => j.id) } : {}),
     },
   });
+  if (esClub) return res.status(201).json(formatearPartida(creada));
 
   // Aviso a los rivales (Web Push y/o Telegram, según lo que tenga activado
   // cada uno — si no tiene nada, notificarJugador no manda nada y no falla,
@@ -568,11 +582,18 @@ router.post("/amistosa", requireAuth, async (req, res) => {
 // desde la Zona de miembros (ver DELETE /:id más abajo). Sesión de socio, no
 // PIN: un amigo sin cuenta no tiene esta pantalla, solo puede jugar. Va
 // ANTES de GET /:id a propósito (si no, Express lo confundiría con un id).
+// La cuenta del club ve los amistosos que ha creado ella (creadaPorClub).
 router.get("/mis-amistosos", requireAuth, async (req, res) => {
-  const jugador = await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
-  if (!jugador) return res.json([]);
-  const todas = await prisma.partidaHerramienta.findMany({ where: { amistosa: true }, orderBy: { creadoEn: "desc" } });
-  const mias = todas.filter((p) => p.jugadoresId1.includes(jugador.id) || p.jugadoresId2.includes(jugador.id));
+  const esClub = req.usuario.rol === "club";
+  const jugador = esClub ? null : await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
+  if (!esClub && !jugador) return res.json([]);
+  const todas = await prisma.partidaHerramienta.findMany({
+    where: { amistosa: true, ...(esClub ? { creadaPorClub: true } : {}) },
+    orderBy: { creadoEn: "desc" },
+  });
+  const mias = esClub
+    ? todas
+    : todas.filter((p) => p.jugadoresId1.includes(jugador.id) || p.jugadoresId2.includes(jugador.id));
   res.json(
     mias.map((p) => ({
       id: p.id,
@@ -598,16 +619,20 @@ router.get("/mis-amistosos", requireAuth, async (req, res) => {
 // cuadros, ni historial de terceros), así que ese resguardo no hace falta
 // aquí. Si estaba finalizado, sus estadísticas dejan de contar en "Acero"
 // (se recalcula al vuelo a partir de las `PartidaHerramienta` que queden).
+// La cuenta del club puede borrar los amistosos que ha creado ella.
 router.delete("/:id", requireAuth, async (req, res) => {
-  const jugador = await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
-  if (!jugador) return res.status(403).json({ error: "Tu cuenta de socio no tiene una ficha de jugador vinculada." });
+  const esClub = req.usuario.rol === "club";
+  const jugador = esClub ? null : await prisma.jugador.findUnique({ where: { usuarioId: req.usuario.sub } });
+  if (!esClub && !jugador) return res.status(403).json({ error: "Tu cuenta de socio no tiene una ficha de jugador vinculada." });
   const partida = await prisma.partidaHerramienta.findUnique({ where: { id: req.params.id } });
   if (!partida) return res.status(204).end();
   if (!partida.amistosa) {
     return res.status(400).json({ error: "Esto no es un amistoso: los partidos de torneo/liga no se borran desde aquí." });
   }
-  const esParticipante = partida.jugadoresId1.includes(jugador.id) || partida.jugadoresId2.includes(jugador.id);
-  if (!esParticipante) return res.status(403).json({ error: "No eres parte de este amistoso." });
+  const puede = esClub
+    ? partida.creadaPorClub
+    : partida.jugadoresId1.includes(jugador.id) || partida.jugadoresId2.includes(jugador.id);
+  if (!puede) return res.status(403).json({ error: "No eres parte de este amistoso." });
   await prisma.partidaHerramienta.delete({ where: { id: partida.id } });
   res.status(204).end();
 });

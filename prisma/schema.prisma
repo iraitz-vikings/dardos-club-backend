@@ -879,6 +879,10 @@ model PartidaHerramienta {
   // ambigüedad. jugadoresId1/jugadoresId2 llevan un único jugadorId cada uno
   // (los amistosos son siempre 1 contra 1, no hay parejas).
   amistosa Boolean @default(false)
+  // Amistoso local creado desde la cuenta del club (la tablet del local, rol
+  // "club"): se juega en la tablet y la cuenta del club lo ve en su lista
+  // "Amistosos del club" y lo puede borrar, aunque no juegue en él.
+  creadaPorClub Boolean @default(false)
 
   // Estado de la visita en curso (solo relevante para partidas remotas,
   // jugadas desde dos dispositivos distintos — hoy únicamente los

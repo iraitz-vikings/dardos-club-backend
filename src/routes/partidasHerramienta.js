@@ -7,6 +7,7 @@ import rateLimit from "express-rate-limit";
 import { pinLimiter } from "../middleware/loginLimiter.js";
 import {
   partidosPendientesDeJugador,
+  partidosPendientesDelClub,
   localizarPartidoConConfig,
   resolverParticipante,
   ladosDePartida,
@@ -18,7 +19,7 @@ import { urlPublicaAmistoso } from "../lib/enlacesPublicos.js";
 import { aplicarResultadoCuadroPartido } from "./torneosClub.js";
 import { aplicarResultadoPartidoLiga } from "./ligasClub.js";
 import { pinValido } from "./jugadores.js";
-import { requireAuth } from "./auth.js";
+import { requireAuth, requireRole } from "./auth.js";
 import { notificarJugador } from "./notificar.js";
 import { leerIdsFabricantes, guardarIdsFabricantes } from "../lib/fabricanteMedias.js";
 import { IDIOMAS_AVISOS_VALIDOS } from "./perfil.js";
@@ -60,6 +61,48 @@ function jugadorPartidaDeLaPeticion(req) {
   } catch {
     return null;
   }
+}
+
+// --- Sesión de la cuenta del club (tablet del local) -----------------------
+// Token { tipo: "partida", club: true, usuarioId } — sin jugadorId, así que
+// requireJugadorPartida (y todo lo que es "de un jugador": perfil, cámaras,
+// sus competiciones…) lo sigue rechazando. Solo lo aceptan las rutas de jugar
+// un partido, con requireJugadorOClub, y ahí la cuenta del club puede llevar
+// cualquier partido: es un dispositivo de confianza que está en el local,
+// como cuando el admin metía el resultado a mano.
+function firmarTokenClub(usuarioId) {
+  return jwt.sign({ tipo: "partida", club: true, usuarioId }, process.env.JWT_SECRET, { expiresIn: "12h" });
+}
+
+function requireJugadorOClub(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: "No has iniciado sesión con tu PIN." });
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    if (payload.tipo !== "partida") throw new Error("token no es de partida");
+    if (payload.club && payload.usuarioId) {
+      req.modoClub = true;
+      req.jugadorPartidaId = null;
+      return next();
+    }
+    if (!payload.jugadorId) throw new Error("token sin jugador");
+    req.jugadorPartidaId = payload.jugadorId;
+    next();
+  } catch {
+    return res.status(401).json({ error: "Tu sesión ha caducado, vuelve a identificarte con tu PIN." });
+  }
+}
+
+// Quién ha hecho algo, para registradoPor/enviadoPor.
+function autorDe(req) {
+  return req.modoClub ? "club" : req.jugadorPartidaId;
+}
+
+// ¿Puede esta petición tocar esta partida? La cuenta del club, siempre; un
+// jugador, solo si juega en ella.
+function puedeLlevarPartida(req, partida) {
+  return !!req.modoClub || indiceLadoDe(partida, req.jugadorPartidaId) !== -1;
 }
 
 function requireJugadorPartida(req, res, next) {
@@ -132,13 +175,26 @@ router.post("/login", pinLimiter, async (req, res) => {
   res.json({ token: firmarTokenPartida(jugador), jugador: { id: jugador.id, nombre: jugador.apodo || jugador.nombre } });
 });
 
+// POST /api/partidas-herramienta/club-sesion - la cuenta del club (socio con
+// rol "club") logueada en la zona de miembros pide un token
+// de la herramienta sin PIN, para la tablet del local: así en un torneo nadie
+// tiene que identificarse, solo elegir el partido. Ver firmarTokenClub.
+router.post("/club-sesion", requireAuth, requireRole("club"), async (req, res) => {
+  res.json({
+    token: firmarTokenClub(req.usuario.sub),
+    jugador: { id: null, nombre: "Cuenta del club", club: true },
+  });
+});
+
 // GET /api/partidas-herramienta/pendientes - partidos del jugador logueado
 // que tienen la herramienta activa y todavía no tienen ganador. Query
 // opcional entidadTipo=torneo|liga & entidadId=... para acotar a una sola
 // página pública (si no se pasa, devuelve de todos los torneos/ligas).
-router.get("/pendientes", requireJugadorPartida, async (req, res) => {
+router.get("/pendientes", requireJugadorOClub, async (req, res) => {
   const { entidadTipo, entidadId } = req.query;
-  let pendientes = await partidosPendientesDeJugador(prisma, req.jugadorPartidaId);
+  let pendientes = req.modoClub
+    ? await partidosPendientesDelClub(prisma)
+    : await partidosPendientesDeJugador(prisma, req.jugadorPartidaId);
   if (entidadTipo) pendientes = pendientes.filter((p) => p.entidadTipo === entidadTipo);
   if (entidadId) pendientes = pendientes.filter((p) => p.entidadId === entidadId);
   res.json(pendientes);
@@ -561,7 +617,7 @@ router.delete("/:id", requireAuth, async (req, res) => {
 // "cuadrante"|"jornada", partidoId, juegoElegido? } — juegoElegido solo hace
 // falta si la configuración de esa ronda/jornada es "ambos" (501 y Cricket a
 // elegir), ver configuracionHerramienta.js.
-router.post("/iniciar", requireJugadorPartida, async (req, res) => {
+router.post("/iniciar", requireJugadorOClub, async (req, res) => {
   const { tipo, partidoId, juegoElegido } = req.body;
   const localizado = await localizarPartidoConConfig(prisma, { tipo, partidoId });
   if (!localizado) {
@@ -576,9 +632,7 @@ router.post("/iniciar", requireJugadorPartida, async (req, res) => {
     if (yaExiste.finalizada) {
       return res.status(409).json({ error: "Este partido ya se ha jugado con la herramienta." });
     }
-    const esParticipante =
-      yaExiste.jugadoresId1.includes(req.jugadorPartidaId) || yaExiste.jugadoresId2.includes(req.jugadorPartidaId);
-    if (!esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
+    if (!puedeLlevarPartida(req, yaExiste)) return res.status(403).json({ error: "No eres parte de este partido." });
     return res.json(formatearPartida(yaExiste));
   }
 
@@ -594,7 +648,7 @@ router.post("/iniciar", requireJugadorPartida, async (req, res) => {
     });
   }
   const esParticipante = lado1.jugadoresId.includes(req.jugadorPartidaId) || lado2.jugadoresId.includes(req.jugadorPartidaId);
-  if (!esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
+  if (!req.modoClub && !esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
 
   let juego = config.juego;
   if (juego === "ambos") {
@@ -705,12 +759,10 @@ router.get("/ice", iceLimiter, async (req, res) => {
   }
 });
 
-router.get("/:id", requireJugadorPartida, async (req, res) => {
+router.get("/:id", requireJugadorOClub, async (req, res) => {
   const partida = await prisma.partidaHerramienta.findUnique({ where: { id: req.params.id } });
   if (!partida) return res.status(404).json({ error: "Partida no encontrada" });
-  const esParticipante =
-    partida.jugadoresId1.includes(req.jugadorPartidaId) || partida.jugadoresId2.includes(req.jugadorPartidaId);
-  if (!esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
+  if (!puedeLlevarPartida(req, partida)) return res.status(403).json({ error: "No eres parte de este partido." });
   res.json(formatearPartida(partida));
 });
 
@@ -722,15 +774,16 @@ router.get("/:id", requireJugadorPartida, async (req, res) => {
 // lados en ESTE dispositivo (modo "local"). Una vez empezado ya no
 // se puede cancelar. Se bloquea la fila para que dos pulsaciones
 // simultáneas no se pisen.
-router.post("/:id/listo", requireJugadorPartida, async (req, res) => {
+// La cuenta del club siempre juega en local (todos en la tablet).
+router.post("/:id/listo", requireJugadorOClub, async (req, res) => {
   const listo = !(req.body && req.body.listo === false);
-  const local = !!(req.body && req.body.local === true);
+  const local = !!req.modoClub || !!(req.body && req.body.local === true);
   const resultado = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "PartidaHerramienta" WHERE id = ${req.params.id} FOR UPDATE`;
     const partida = await tx.partidaHerramienta.findUnique({ where: { id: req.params.id } });
     if (!partida) return { fallo: [404, "Partida no encontrada"] };
     const ids = [...new Set([...partida.jugadoresId1, ...partida.jugadoresId2])];
-    if (!ids.includes(req.jugadorPartidaId)) return { fallo: [403, "No eres parte de este partido."] };
+    if (!req.modoClub && !ids.includes(req.jugadorPartidaId)) return { fallo: [403, "No eres parte de este partido."] };
     const actuales = new Set(partida.listosInicio || []);
     const empezada = !!partida.modoJuego || partida.legs.length > 0 || ladosListos(partida, actuales);
     if (empezada) {
@@ -759,11 +812,11 @@ router.post("/:id/listo", requireJugadorPartida, async (req, res) => {
 // POST /api/partidas-herramienta/:id/orden - orden de tiro (body: { orden:
 // [índices de lado] }), solo antes de empezar y por cualquier participante.
 // El leg 1 lo empieza el primero del orden, el 2 el segundo, y así.
-router.post("/:id/orden", requireJugadorPartida, async (req, res) => {
+router.post("/:id/orden", requireJugadorOClub, async (req, res) => {
   const orden = req.body && req.body.orden;
   const partida = await prisma.partidaHerramienta.findUnique({ where: { id: req.params.id } });
   if (!partida) return res.status(404).json({ error: "Partida no encontrada" });
-  if (indiceLadoDe(partida, req.jugadorPartidaId) === -1) return res.status(403).json({ error: "No eres parte de este partido." });
+  if (!puedeLlevarPartida(req, partida)) return res.status(403).json({ error: "No eres parte de este partido." });
   if (partida.modoJuego || partida.legs.length > 0) return res.status(409).json({ error: "El partido ya ha empezado." });
   const n = ladosDePartida(partida).length;
   const valido =
@@ -781,7 +834,7 @@ router.post("/:id/orden", requireJugadorPartida, async (req, res) => {
 // alcanza "al mejor de N" (mayoría de legs), se aplica el resultado final al
 // partido real (CuadroPartido o PartidoLiga) con la misma lógica que usa el
 // PUT de administración manual, y esta partida queda marcada `finalizada`.
-router.post("/:id/legs", requireJugadorPartida, async (req, res) => {
+router.post("/:id/legs", requireJugadorOClub, async (req, res) => {
   const { ladoGanador, estadisticas } = req.body;
   const partida = await prisma.partidaHerramienta.findUnique({ where: { id: req.params.id } });
   if (!partida) return res.status(404).json({ error: "Partida no encontrada" });
@@ -790,9 +843,7 @@ router.post("/:id/legs", requireJugadorPartida, async (req, res) => {
     return res.status(400).json({ error: "Falta indicar qué lado ha ganado el leg." });
   }
   if (partida.finalizada) return res.status(409).json({ error: "Esta partida ya ha terminado." });
-  const esParticipante =
-    partida.jugadoresId1.includes(req.jugadorPartidaId) || partida.jugadoresId2.includes(req.jugadorPartidaId);
-  if (!esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
+  if (!puedeLlevarPartida(req, partida)) return res.status(403).json({ error: "No eres parte de este partido." });
 
   // registradoPor/registradoEn: quién metió este leg (sesión de PIN) y
   // cuándo. En torneos/ligas se juega en un dispositivo compartido con la
@@ -804,7 +855,7 @@ router.post("/:id/legs", requireJugadorPartida, async (req, res) => {
       numero: partida.legs.length + 1,
       ladoGanador,
       estadisticas: estadisticas || {},
-      registradoPor: req.jugadorPartidaId,
+      registradoPor: autorDe(req),
       registradoEn: new Date().toISOString(),
     },
   ];
@@ -840,7 +891,7 @@ router.post("/:id/legs", requireJugadorPartida, async (req, res) => {
     const resultado = legsGanadosLados.join("-");
     console.log(
       `[herramienta] partida ${partida.id} terminada ${resultado} (${partida.etiqueta1} vs ${partida.etiqueta2}), ` +
-        `gana ${ganadorEtiqueta}; último leg registrado por jugador ${req.jugadorPartidaId}`
+        `gana ${ganadorEtiqueta}; último leg registrado por ${req.modoClub ? "la cuenta del club" : `jugador ${req.jugadorPartidaId}`}`
     );
     if (partida.cuadroPartidoId) {
       await aplicarResultadoCuadroPartido(partida.cuadroPartidoId, { resultado, ganador: ganadorEtiqueta });
@@ -867,19 +918,17 @@ router.post("/:id/legs", requireJugadorPartida, async (req, res) => {
 // entre leg y leg) se acepta el primer envío de cualquiera de los dos
 // participantes para arrancarla: no hay hoy una regla de "quién empieza"
 // explícita en el backend para amistosos, la fija el frontend.
-router.put("/:id/visita", requireJugadorPartida, async (req, res) => {
+router.put("/:id/visita", requireJugadorOClub, async (req, res) => {
   const partida = await prisma.partidaHerramienta.findUnique({ where: { id: req.params.id } });
   if (!partida) return res.status(404).json({ error: "Partida no encontrada" });
   if (partida.finalizada) return res.status(409).json({ error: "Esta partida ya ha terminado." });
-  const esParticipante =
-    partida.jugadoresId1.includes(req.jugadorPartidaId) || partida.jugadoresId2.includes(req.jugadorPartidaId);
-  if (!esParticipante) return res.status(403).json({ error: "No eres parte de este partido." });
+  if (!puedeLlevarPartida(req, partida)) return res.status(403).json({ error: "No eres parte de este partido." });
 
   if (!req.body || !req.body.turnoJugadorId) {
     return res.status(400).json({ error: "Falta indicar de quién es el turno." });
   }
   const guardada = partida.visitaEnCurso;
-  if (esPartidaRemota(partida)) {
+  if (esPartidaRemota(partida) && !req.modoClub) {
     const turnoActual = guardada?.turnoJugadorId;
     if (turnoActual && indiceLadoDe(partida, turnoActual) !== indiceLadoDe(partida, req.jugadorPartidaId)) {
       return res.status(403).json({ error: "No es tu turno." });
@@ -894,14 +943,14 @@ router.put("/:id/visita", requireJugadorPartida, async (req, res) => {
   if (typeof req.body.leg === "number" && req.body.leg !== partida.legs.length + 1) {
     return res.json(formatearPartida(partida));
   }
-  const mismoEmisor = !guardada?.enviadoPor || guardada.enviadoPor === req.jugadorPartidaId;
+  const mismoEmisor = !guardada?.enviadoPor || guardada.enviadoPor === autorDe(req);
   if (mismoEmisor && guardada && typeof guardada.secuencia === "number" && !(req.body.secuencia > guardada.secuencia)) {
     return res.json(formatearPartida(partida));
   }
 
   const actualizada = await prisma.partidaHerramienta.update({
     where: { id: partida.id },
-    data: { visitaEnCurso: { ...req.body, enviadoPor: req.jugadorPartidaId } },
+    data: { visitaEnCurso: { ...req.body, enviadoPor: autorDe(req) } },
   });
   res.json(formatearPartida(actualizada));
 });

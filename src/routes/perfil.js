@@ -18,8 +18,18 @@ async function obtenerOCrearJugador(usuarioId) {
   return jugador;
 }
 
+// La cuenta del club (rol "club", la tablet del local) no es un jugador: no
+// tiene perfil, ni PIN, ni se le crea ficha (si no, saldría en "Jugadores del
+// club" en cuanto alguien abriera "Mi perfil" en la tablet).
+function sinCuentaClub(req, res, next) {
+  if (req.usuario?.rol === "club") {
+    return res.status(403).json({ error: "La cuenta del club no tiene perfil de jugador." });
+  }
+  next();
+}
+
 // GET /api/perfil - el perfil del socio logueado (se crea solo la primera vez)
-router.get("/", requireAuth, async (req, res) => {
+router.get("/", requireAuth, sinCuentaClub, async (req, res) => {
   const jugador = await obtenerOCrearJugador(req.usuario.sub);
   const usuario = await prisma.usuario.findUnique({ where: { id: req.usuario.sub } });
   res.json({
@@ -137,7 +147,7 @@ router.get("/historial", requireAuth, async (req, res) => {
 export const IDIOMAS_AVISOS_VALIDOS = ["es", "eu", "fr"];
 
 // PUT /api/perfil - el socio edita su propio perfil
-router.put("/", requireAuth, async (req, res) => {
+router.put("/", requireAuth, sinCuentaClub, async (req, res) => {
   const { nombre, apodo, avatarUrl, bio, idiomaAvisos, idsFabricantes } = req.body;
   if (idiomaAvisos !== undefined && !IDIOMAS_AVISOS_VALIDOS.includes(idiomaAvisos)) {
     return res.status(400).json({ error: "Idioma de avisos no válido." });
@@ -192,7 +202,7 @@ router.put("/", requireAuth, async (req, res) => {
 // pública al jugar un partido de torneo/liga con la herramienta de marcador.
 // No hace falta repetir la contraseña: ya ha demostrado quién es con el JWT
 // de su sesión, igual que para el resto de cambios de "Mi perfil".
-router.put("/pin", requireAuth, async (req, res) => {
+router.put("/pin", requireAuth, sinCuentaClub, async (req, res) => {
   const { pin } = req.body;
   if (!pinValido(pin)) {
     return res.status(400).json({ error: "El PIN tiene que ser de 4 dígitos." });

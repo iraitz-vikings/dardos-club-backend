@@ -76,7 +76,13 @@ export function requireRole(...roles) {
   };
 }
 
-const ROLES_VALIDOS = ["jugador", "capitan", "admin"];
+// "club": cuenta compartida del club (la tablet del local). Entra en la zona
+// de miembros como cualquier socio, pero no es una persona: no tiene ficha
+// de jugador (no sale en "Jugadores del club" ni en ningún cuadro) y en la
+// herramienta de marcador puede abrir y llevar CUALQUIER partido pendiente
+// sin que cada jugador meta su PIN (ver POST /api/partidas-herramienta/club-sesion).
+// No da permisos de admin.
+export const ROLES_VALIDOS = ["jugador", "capitan", "admin", "club"];
 const LONGITUD_MINIMA_PASSWORD = 6;
 
 function firmarToken(usuario) {
@@ -192,6 +198,8 @@ async function comprobarFichaVinculable(jugadorId) {
 }
 
 async function asignarFichaJugador(usuario, jugadorId) {
+  // La cuenta del club no es un jugador: sin ficha.
+  if (usuario.rol === "club") return null;
   const existente = await prisma.jugador.findUnique({ where: { usuarioId: usuario.id } });
   if (existente) return existente;
   if (jugadorId) {
@@ -374,6 +382,9 @@ router.post("/:id/vincular-jugador", requireAdmin, async (req, res) => {
     prisma.jugador.findUnique({ where: { usuarioId: req.params.id } }),
   ]);
   if (!usuario) return res.status(404).json({ error: "Cuenta no encontrada" });
+  if (usuario.rol === "club") {
+    return res.status(409).json({ error: "La cuenta del club no lleva ficha de jugador." });
+  }
   if (fichaActual) {
     return res.status(409).json({
       error: "Esta cuenta ya tiene ficha de jugador: fusiona la otra ficha en ella desde Admin → Jugadores.",

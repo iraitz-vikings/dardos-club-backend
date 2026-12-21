@@ -187,6 +187,94 @@ export async function partidosPendientesDeJugador(prisma, jugadorId) {
   return pendientes;
 }
 
+// Igual que partidosPendientesDeJugador, pero de TODO el club: los partidos
+// pendientes de cualquier torneo/liga con la herramienta activa (y los
+// amistosos a medias), para la cuenta del club (la tablet del local, rol
+// "club" — ver POST /club-sesion en src/routes/partidasHerramienta.js), que
+// elige el partido directamente sin que nadie meta su PIN. Mismo formato,
+// con etiquetaPropia/etiquetaRival = lado 1/lado 2 del partido.
+export async function partidosPendientesDelClub(prisma) {
+  const pendientes = [];
+
+  const cuadrantes = await prisma.cuadrante.findMany({
+    include: { torneoClub: true, liga: true, partidos: true },
+  });
+  for (const cuadrante of cuadrantes) {
+    const entidad = cuadrante.torneoClub || cuadrante.liga;
+    if (!entidad || entidad.borradoEn || !entidad.configuracionHerramienta?.activa) continue;
+    const partidos = cuadrante.partidos
+      .filter((p) => !p.ganador && p.jugador1 && p.jugador2)
+      .sort((a, b) => String(a.rama).localeCompare(String(b.rama)) || a.ronda - b.ronda);
+    for (const partido of partidos) {
+      const config = configuracionParaRonda(entidad.configuracionHerramienta, claveRondaCuadroPartido(partido));
+      if (!config) continue;
+      pendientes.push({
+        tipo: "cuadrante",
+        partidoId: partido.id,
+        cuadranteId: cuadrante.id,
+        entidadTipo: cuadrante.torneoClub ? "torneo" : "liga",
+        entidadId: entidad.id,
+        entidadNombre: entidad.nombre,
+        cuadranteNombre: cuadrante.nombre,
+        rama: partido.rama,
+        ronda: partido.ronda,
+        etiquetaPropia: partido.jugador1,
+        etiquetaRival: partido.jugador2,
+        juegoConfigurado: config.juego,
+        alMejorDe: config.alMejorDe,
+      });
+    }
+  }
+
+  const ligas = await prisma.ligaClub.findMany({
+    where: { borradoEn: null },
+    include: { partidos: true },
+  });
+  for (const liga of ligas) {
+    if (!liga.configuracionHerramienta?.activa) continue;
+    const partidos = liga.partidos
+      .filter((p) => !p.ganador && p.participante1 && p.participante2)
+      .sort((a, b) => a.jornada - b.jornada);
+    for (const partido of partidos) {
+      const config = configuracionParaRonda(liga.configuracionHerramienta, claveJornadaPartidoLiga(partido));
+      if (!config) continue;
+      pendientes.push({
+        tipo: "jornada",
+        partidoId: partido.id,
+        entidadTipo: "liga",
+        entidadId: liga.id,
+        entidadNombre: liga.nombre,
+        jornada: partido.jornada,
+        etiquetaPropia: partido.participante1,
+        etiquetaRival: partido.participante2,
+        juegoConfigurado: config.juego,
+        alMejorDe: config.alMejorDe,
+      });
+    }
+  }
+
+  const amistosos = await prisma.partidaHerramienta.findMany({
+    where: { amistosa: true, finalizada: false },
+    orderBy: { creadoEn: "asc" },
+  });
+  for (const partida of amistosos) {
+    const lados = ladosDePartida(partida);
+    pendientes.push({
+      tipo: "amistosa",
+      partidaHerramientaId: partida.id,
+      entidadTipo: "amistosa",
+      entidadId: null,
+      entidadNombre: "Amistoso",
+      etiquetaPropia: lados[0].etiqueta,
+      etiquetaRival: lados.slice(1).map((l) => l.etiqueta).join(", "),
+      juegoConfigurado: partida.juego,
+      alMejorDe: partida.alMejorDe,
+    });
+  }
+
+  return pendientes;
+}
+
 // Localiza un partido pendiente concreto (para /iniciar) y su configuración
 // resuelta. `tipo` + `partidoId` identifican el partido tal como los devuelve
 // partidosPendientesDeJugador. Devuelve null si no se encuentra, ya tiene
